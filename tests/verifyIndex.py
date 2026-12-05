@@ -83,7 +83,7 @@ def pick_frames(samples, n, split, rng):
     for s in samples:
         if split and s.get('split') != split:
             continue
-        frames[s['dataset']].setdefault((s['scene'], s['frame']), s)
+        frames[s['dataset']].setdefault((s['scene'], s['frame'], s.get('imageFrame', s['frame'])), s)
     picks = {}
     for dataset, by_frame in sorted(frames.items()):
         keys = list(by_frame)
@@ -99,6 +99,7 @@ def parse_args(argv=None):
     p.add_argument('-o', '--out', default=DEFAULT_OUT, help=f'output folder (default: {DEFAULT_OUT})')
     p.add_argument('-n', '--num', type=int, default=4, help='frames per dataset (default 4)')
     p.add_argument('--split', choices=('train', 'val', 'test'), help='only pick frames from this split')
+    p.add_argument('--offset-only', action='store_true', help='only pick pairs whose image is from another frame')
     p.add_argument('--decalib', action='store_true', help='add a panel with the stored random de-calibration')
     p.add_argument('--seed', type=int, help='random seed (default: different every run)')
     p.add_argument('--data-root', default=os.environ.get('FCALIB_DATA_ROOT'),
@@ -115,6 +116,8 @@ def main(argv=None):
     samples = index['samples'] if isinstance(index, dict) else index
     data_root = args.data_root or (index.get('meta', {}).get('dataRoot', '') if isinstance(index, dict) else '')
 
+    if args.offset_only:
+        samples = [s for s in samples if s.get('frameOffset')]
     picks = pick_frames(samples, args.num, args.split, np.random.default_rng(args.seed))
     if not picks:
         sys.exit('No frames to verify' + (f' in split {args.split}' if args.split else ''))
@@ -125,6 +128,8 @@ def main(argv=None):
         panels = []
         for s in chosen:
             label = f'{s["scene"]} {s["frame"]}'
+            if s.get('frameOffset'):
+                label += f' -> image {s["imageFrame"]} ({s["frameOffset"]:+d})'
             image = cv2.imread(os.path.join(data_root, s['leftImageFP']), cv2.IMREAD_COLOR)
             if image is None or not os.path.isfile(os.path.join(data_root, s['pointCldFP'])):
                 print(f'FAIL  {label}: missing image or point cloud under data root {data_root!r}')
@@ -146,7 +151,10 @@ def main(argv=None):
                 bad = draw_overlay(image, uv_b, depth_b, max_range, f'{dataset} {label}  de-calibrated')
                 overlay = np.vstack([overlay, np.full((6, w, 3), 255, np.uint8), bad])
 
-            name = f'{s["scene"].split("/", 1)[1]}_{s["frame"]}.png'.replace('/', '_')
+            name = f'{s["scene"].split("/", 1)[1]}_{s["frame"]}'
+            if s.get('frameOffset'):
+                name += f'_img{s["imageFrame"]}'
+            name = (name + '.png').replace('/', '_')
             cv2.imwrite(os.path.join(args.out, dataset, name), overlay)
             panels.append(overlay)
 

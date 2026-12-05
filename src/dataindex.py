@@ -31,6 +31,20 @@ Examples:
 Entries in each split are de-calibrated by a random rotation (each Euler angle
 uniform in +-anglim degrees) and translation (each axis uniform in +-translim
 metres), drawn from a seeded generator so the index is reproducible.
+
+Temporal offsets (KITTI only, --max-frame-offset N): besides the image taken
+with the scan, each LiDAR frame i is also paired with --offsets-per-frame
+images j picked at random from frames i-N .. i+N (j != i). The ground-truth
+transform of such a pair carries the motion between the two frames, from the
+ground-truth poses in <kitti>/poses/XX.txt (left camera cam0 poses, one 3x4 per
+frame, in the cam0 frame of frame 0):
+
+    alignTransMat = inv(pose_j) @ pose_i @ Tr      (LiDAR at i -> cam0 at j)
+
+Only sequences 00-10 ship poses; the others keep the offset-0 pairing only.
+Entries record 'frame' (the LiDAR frame), 'imageFrame' and 'frameOffset'.
+
+    python dataindex.py -d kitti -p kitti --max-frame-offset 5 --offsets-per-frame 3
 """
 import argparse
 import glob
@@ -108,11 +122,13 @@ def projection_from_intrinsics(K):
     return P
 
 
-def make_entry(dataset, scene, frame, image, lidar, dims, Tr, P, split=None):
+def make_entry(dataset, scene, frame, image, lidar, dims, Tr, P, split=None, image_frame=None):
     entry = {
         'dataset': dataset,
         'scene': f'{dataset}/{scene}',
-        'frame': str(frame),
+        'frame': str(frame),               # LiDAR frame
+        'imageFrame': str(frame if image_frame is None else image_frame),
+        'frameOffset': 0 if image_frame is None else int(image_frame) - int(frame),
         'leftImageFP': image,
         'pointCldFP': lidar,
         'ptCldDims': dims,                 # float32 values per point in the LiDAR file
@@ -137,8 +153,37 @@ def read_kitti_calib(path):
     return calib
 
 
+def read_kitti_poses(path):
+    """4x4 cam0 poses (cam0 at frame k -> cam0 at frame 0), one per frame."""
+    rows = np.loadtxt(path, dtype=float).reshape(-1, 12)
+    poses = np.tile(np.eye(4), (len(rows), 1, 1))
+    poses[:, :3, :4] = rows.reshape(-1, 3, 4)
+    return poses
+
+
+def find_kitti_poses_dir(root, seq_root):
+    for d in (os.path.join(root, 'poses'), os.path.join(os.path.dirname(seq_root), 'poses')):
+        if os.path.isdir(d):
+            return d
+    return None
+
+
+def pick_offsets(fid, n_frames, has_image, args, rng):
+    """Frame offsets for LiDAR frame fid: 0 plus up to offsets_per_frame random ones in +-max_frame_offset."""
+    i = int(fid)
+    candidates = [o for o in range(-args.max_frame_offset, args.max_frame_offset + 1)
+                  if o != 0 and 0 <= i + o < n_frames and has_image(i + o)]
+    k = len(candidates) if args.offsets_per_frame <= 0 else min(args.offsets_per_frame, len(candidates))
+    chosen = rng.choice(candidates, size=k, replace=False) if k else []
+    return [0] + sorted(int(o) for o in chosen)
+
+
 def index_kitti(root, args, stats):
     seq_root = os.path.join(root, 'sequences') if os.path.isdir(os.path.join(root, 'sequences')) else root
+    poses_dir = find_kitti_poses_dir(root, seq_root) if args.max_frame_offset > 0 else None
+    if args.max_frame_offset > 0 and poses_dir is None:
+        log(f'  kitti: no poses/ folder next to {seq_root}; temporal offsets disabled')
+    offset_rng = np.random.default_rng([args.seed, 1])     # separate stream: splits and de-calibrations stay as without offsets
     for seq in sorted(os.listdir(seq_root)):
         seq_dir = os.path.join(seq_root, seq)
         calib_fp = os.path.join(seq_dir, 'calib.txt')
@@ -149,9 +194,24 @@ def index_kitti(root, args, stats):
             continue
 
         calib = read_kitti_calib(calib_fp)
+        tr_key = next((k for k in ('Tr', 'Tr_velo_to_cam') if k in calib), None)
+        if tr_key is None or 'P2' not in calib:
+            sys.exit(f'kitti: {calib_fp} has no LiDAR->camera transform (Tr) or no P2.\n'
+                     f'  The calib.txt files shipped inside data_odometry_color.zip / data_odometry_gray.zip only\n'
+                     f'  hold P0-P3. Unpack data_odometry_calib.zip over them (unzip -o data_odometry_calib.zip).')
         P = calib['P2'].reshape(3, 4)
         Tr = np.eye(4)
-        Tr[:3, :4] = calib['Tr'].reshape(3, 4)    # velodyne -> rectified cam0; P2 maps cam0 -> image_2
+        Tr[:3, :4] = calib[tr_key].reshape(3, 4)    # velodyne -> rectified cam0; P2 maps cam0 -> image_2
+
+        poses = None
+        pose_fp = os.path.join(poses_dir, seq + '.txt') if poses_dir else None
+        if pose_fp and os.path.isfile(pose_fp):
+            poses = read_kitti_poses(pose_fp)
+        elif poses_dir:
+            stats['sequences without poses (offset 0 only)'] += 1
+
+        width = len(next((f for f in os.listdir(img_dir) if f.endswith('.png')), '000000.png')) - 4
+        image_fp = lambda k: os.path.join(img_dir, f'{k:0{width}d}.png')
 
         for fname in sorted(os.listdir(velo_dir)):
             if not fname.endswith('.bin'):
@@ -161,7 +221,21 @@ def index_kitti(root, args, stats):
             if not os.path.isfile(img_fp):
                 stats['missing files'] += 1
                 continue
-            yield make_entry('kitti', seq, fid, img_fp, os.path.join(velo_dir, fname), 4, Tr, P)
+            lidar_fp = os.path.join(velo_dir, fname)
+            yield make_entry('kitti', seq, fid, img_fp, lidar_fp, 4, Tr, P)
+
+            if poses is None:
+                continue
+            if int(fid) >= len(poses):
+                stats['frames without a pose'] += 1
+                continue
+            i = int(fid)
+            for o in pick_offsets(fid, len(poses), lambda k: os.path.isfile(image_fp(k)), args, offset_rng)[1:]:
+                j = i + o
+                # LiDAR at frame i -> cam0 at frame i -> world (cam0 at frame 0) -> cam0 at frame j
+                Tr_ij = inv_tf(poses[j]) @ poses[i] @ Tr
+                yield make_entry('kitti', seq, fid, image_fp(j), lidar_fp, 4, Tr_ij, P,
+                                 image_frame=f'{j:0{width}d}')
 
 
 # --------------------------------------------------------------------------- #
@@ -422,9 +496,11 @@ def build_index(args):
                 samples.append(s)
 
         counts = Counter(e['split'] for e in entries)
+        offset_pairs = sum(e['frameOffset'] != 0 for e in entries)
         summary[dataset] = {
             'path': os.path.relpath(root, args.data_root),
             'frames': len(entries),
+            'temporalOffsetPairs': offset_pairs,      # entries whose image is from another frame (included in frames)
             'scenes': {sp: sorted({e['scene'] for e in entries if e['split'] == sp}) for sp in SPLITS},
             'framesPerSplit': {sp: counts.get(sp, 0) for sp in SPLITS},
             'lidar': lidar,
@@ -432,7 +508,7 @@ def build_index(args):
         }
         log(f'  {len(entries)} frames in {len({e["scene"] for e in entries})} scenes '
             f'({", ".join(f"{sp} {counts.get(sp, 0)}" for sp in SPLITS)}), '
-            f'skipped {dict(stats) or 0}, {time.time() - t0:.1f}s')
+            f'{offset_pairs} with a temporal offset, skipped {dict(stats) or 0}, {time.time() - t0:.1f}s')
 
     return {
         'meta': {
@@ -441,6 +517,8 @@ def build_index(args):
             'anglimDeg': args.anglim,
             'translimM': args.translim,
             'perturbationsPerFrame': args.perturbations,
+            'maxFrameOffset': args.max_frame_offset,
+            'offsetsPerFrame': args.offsets_per_frame,
             'seed': args.seed,
             'datasets': summary,
         },
@@ -464,6 +542,12 @@ def parse_args(argv=None):
     p.add_argument('-a', '--anglim', type=float, default=20.0, help='max de-calibration angle per axis, degrees (default 20)')
     p.add_argument('-l', '--translim', type=float, default=0.1, help='max de-calibration translation per axis, metres (default 0.1)')
     p.add_argument('-k', '--perturbations', type=int, default=1, help='random de-calibrations per frame (default 1)')
+    p.add_argument('--max-frame-offset', type=int, default=0,
+                   help='KITTI: also pair each scan with images up to this many frames earlier or later, '
+                        'using the ground-truth poses (default 0 = off)')
+    p.add_argument('--offsets-per-frame', type=int, default=3,
+                   help='KITTI: random offset images per scan, on top of the scan\'s own image; '
+                        '0 = every offset in range (default 3)')
     p.add_argument('--seed', type=int, default=0, help='random seed for splits and de-calibrations (default 0)')
     p.add_argument('--val-ratio', type=float, default=0.1, help='share of scenes for validation (default 0.1)')
     p.add_argument('--test-ratio', type=float, default=0.1, help='share of scenes for test (default 0.1)')
@@ -480,6 +564,10 @@ def parse_args(argv=None):
         p.error('give one -p/--path for every -d/--dataset')
     if args.perturbations < 1:
         p.error('--perturbations must be at least 1')
+    if args.max_frame_offset < 0 or args.offsets_per_frame < 0:
+        p.error('--max-frame-offset and --offsets-per-frame must not be negative')
+    if args.max_frame_offset > 0 and 'kitti' not in args.dataset:
+        log('--max-frame-offset only applies to KITTI; ignored for the other datasets')
     return args
 
 
